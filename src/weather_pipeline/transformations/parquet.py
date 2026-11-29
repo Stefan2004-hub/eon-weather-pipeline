@@ -66,6 +66,13 @@ def transform_extraction(settings: Settings, extraction_id: str) -> TransformRes
     """Validate a manifest-indexed extraction and publish one Parquet file."""
 
     manifest = _find_manifest_record(settings.manifest_path, extraction_id)
+    return transform_record(settings, manifest)
+
+
+def transform_record(settings: Settings, manifest: dict[str, object]) -> TransformResult:
+    """Transform a record already selected from the manifest."""
+
+    extraction_id = str(manifest["extraction_id"])
     bronze_path = _bronze_path(settings, manifest)
     sidecar = _read_json_object(bronze_path.with_suffix(".metadata.json"), "metadata sidecar")
     _check_metadata(manifest, sidecar, extraction_id)
@@ -96,24 +103,9 @@ def transform_extraction(settings: Settings, extraction_id: str) -> TransformRes
 
 
 def _find_manifest_record(path: Path, extraction_id: str) -> dict[str, object]:
-    matches = []
-    try:
-        with path.open(encoding="utf-8") as handle:
-            for line_number, line in enumerate(handle, 1):
-                try:
-                    record = json.loads(line)
-                except json.JSONDecodeError as exc:
-                    raise SilverValidationError(
-                        f"invalid manifest JSON at line {line_number}"
-                    ) from exc
-                if not isinstance(record, dict):
-                    raise SilverValidationError(f"invalid manifest record at line {line_number}")
-                if record.get("extraction_id") == extraction_id:
-                    matches.append(record)
-    except FileNotFoundError:
-        pass
-    except (OSError, UnicodeDecodeError) as exc:
-        raise SilverValidationError(f"cannot read Bronze manifest: {exc}") from exc
+    matches = [
+        record for record in read_manifest(path) if record.get("extraction_id") == extraction_id
+    ]
     if not matches:
         raise SilverValidationError(
             f"No successful manifest record found for extraction {extraction_id}"
@@ -126,6 +118,29 @@ def _find_manifest_record(path: Path, extraction_id: str) -> dict[str, object]:
             f"extraction {extraction_id} has manifest status {record.get('status')!r}"
         )
     return record
+
+
+def read_manifest(path: Path) -> list[dict[str, object]]:
+    """Read and validate the complete local manifest once."""
+
+    records = []
+    try:
+        with path.open(encoding="utf-8") as handle:
+            for line_number, line in enumerate(handle, 1):
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    raise SilverValidationError(
+                        f"invalid manifest JSON at line {line_number}"
+                    ) from exc
+                if not isinstance(record, dict):
+                    raise SilverValidationError(f"invalid manifest record at line {line_number}")
+                records.append(record)
+    except FileNotFoundError:
+        pass
+    except (OSError, UnicodeDecodeError) as exc:
+        raise SilverValidationError(f"cannot read Bronze manifest: {exc}") from exc
+    return records
 
 
 def _bronze_path(settings: Settings, metadata: dict[str, object]) -> Path:

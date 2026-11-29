@@ -25,14 +25,25 @@ def test_cli_requires_a_command(capsys) -> None:
     assert "the following arguments are required: command" in capsys.readouterr().err
 
 
-def test_ingest_cli_reports_partial_results(monkeypatch) -> None:
+def test_ingest_cli_reports_partial_results(monkeypatch, caplog) -> None:
     monkeypatch.setenv("WEATHER_PIPELINE_PROJECT_ROOT", ".")
     timestamp = datetime.now(UTC)
     summary = IngestionRunSummary(
         "run",
         timestamp,
         timestamp,
-        (ExtractionResult("extract", "iasi", "forecast", "FAILED", None, "offline"),),
+        (
+            ExtractionResult("ok", "bucharest", "forecast", "SUCCESS", None, None),
+            ExtractionResult(
+                "extract", "iasi", "forecast", "FAILED_UNTRACEABLE", None, "manifest failed"
+            ),
+        ),
     )
     with patch("weather_pipeline.cli.run_ingestion", return_value=summary):
         assert main(["ingest", "--location", "iasi"]) == 1
+    assert any(
+        "ingestion PARTIAL" in record.message
+        and "run_id=run" in record.message
+        and "iasi: FAILED_UNTRACEABLE" in record.message
+        for record in caplog.records
+    )
