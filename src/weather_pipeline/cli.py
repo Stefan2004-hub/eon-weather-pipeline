@@ -171,6 +171,7 @@ def _run_transform_batch(settings: Settings, run_id: str) -> int:
                     {
                         "run_id": run_id,
                         "extraction_id": extraction_id,
+                        "location_id": record.get("location_id"),
                         "outcome": "SKIPPED",
                         "ingestion_status": record.get("status"),
                         "errors": [record.get("error", "ingestion did not succeed")],
@@ -185,6 +186,7 @@ def _run_transform_batch(settings: Settings, run_id: str) -> int:
             entry = {
                 "run_id": run_id,
                 "extraction_id": extraction_id,
+                "location_id": record.get("location_id"),
                 "outcome": "SUCCESS",
                 "input_rows": result.input_rows,
                 "output_rows": result.output_rows,
@@ -197,6 +199,7 @@ def _run_transform_batch(settings: Settings, run_id: str) -> int:
             entry = {
                 "run_id": run_id,
                 "extraction_id": extraction_id,
+                "location_id": record.get("location_id"),
                 "outcome": "FAILED",
                 "input_rows": exc.input_rows if isinstance(exc, SilverValidationError) else 0,
                 "output_rows": 0,

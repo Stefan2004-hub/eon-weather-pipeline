@@ -149,8 +149,10 @@ def test_gold_rejects_invalid_schema_and_duplicate_utc_hours(tmp_path, monkeypat
 def test_batch_isolation_skips_failure_continues_and_rejects_duplicates(
     tmp_path, monkeypatch, capsys
 ) -> None:
-    settings, _, _ = seed(tmp_path, "good")
-    seed(tmp_path, "bad", data={"hourly": {}, "hourly_units": payload()["hourly_units"]})
+    settings, _, _ = seed(
+        tmp_path, "bad", data={"hourly": {}, "hourly_units": payload()["hourly_units"]}
+    )
+    seed(tmp_path, "good")
     seed(tmp_path, "failed", status="FAILED")
     _, other_bronze, other_record = seed(tmp_path, "other")
     records = [json.loads(line) for line in settings.manifest_path.read_text().splitlines()]
@@ -160,8 +162,16 @@ def test_batch_isolation_skips_failure_continues_and_rejects_duplicates(
     settings.manifest_path.write_text("\n".join(json.dumps(record) for record in records) + "\n")
     code, entries = _call(monkeypatch, capsys, tmp_path, "transform", "--run-id", "run1")
     assert code == 1
-    assert [entry["outcome"] for entry in entries] == ["SUCCESS", "FAILED", "SKIPPED", "FAILED"]
+    assert [entry["outcome"] for entry in entries] == ["FAILED", "SUCCESS", "SKIPPED", "FAILED"]
+    assert [(entry["extraction_id"], entry["location_id"]) for entry in entries[:-1]] == [
+        ("bad", "iasi"),
+        ("good", "iasi"),
+        ("failed", "iasi"),
+    ]
     assert entries[-1]["summary"] == {"eligible": 2, "succeeded": 1, "failed": 1, "skipped": 1}
+    good_path = Path(entries[1]["output_path"])
+    assert good_path.exists()
+    assert good_path.name == "good.parquet"
     assert len(list(settings.silver_dir.rglob("*.parquet"))) == 1
     code, entries = _call(monkeypatch, capsys, tmp_path, "transform", "--run-id", "run2")
     assert code == 0 and entries[-1]["summary"]["succeeded"] == 1
@@ -212,6 +222,7 @@ def test_mocked_multi_location_ingest_batch_gold(tmp_path, monkeypatch, capsys) 
         settings,
         (
             Location("iasi", "Iasi", 47, 27, "Europe/Bucharest"),
+            Location("cluj", "Cluj", 46, 23, "Europe/Bucharest"),
             Location("bucharest", "Bucharest", 44, 26, "Europe/Bucharest"),
         ),
         dataset="forecast",
@@ -224,11 +235,31 @@ def test_mocked_multi_location_ingest_batch_gold(tmp_path, monkeypatch, capsys) 
     assert summary.status == "PARTIAL"
     code, entries = _call(monkeypatch, capsys, tmp_path, "transform", "--run-id", summary.run_id)
     assert code == 0 and entries[-1]["summary"] == {
-        "eligible": 1,
-        "succeeded": 1,
+        "eligible": 2,
+        "succeeded": 2,
         "failed": 0,
         "skipped": 1,
     }
+    assert [entry["location_id"] for entry in entries[:-1]] == ["iasi", "cluj", "bucharest"]
+    assert [entry["outcome"] for entry in entries[:-1]] == ["SUCCESS", "SUCCESS", "SKIPPED"]
+    first_paths = {entry["location_id"]: entry["output_path"] for entry in entries[:2]}
+    assert len(set(first_paths.values())) == 2
+    assert all(Path(path).exists() for path in first_paths.values())
+    first_tables = {location: pq.ParquetFile(path).read() for location, path in first_paths.items()}
+
+    code, rerun_entries = _call(
+        monkeypatch, capsys, tmp_path, "transform", "--run-id", summary.run_id
+    )
+    assert code == 0
+    assert rerun_entries[-1]["summary"] == entries[-1]["summary"]
+    assert {
+        entry["location_id"]: entry["output_path"] for entry in rerun_entries[:2]
+    } == first_paths
+    for location, path in first_paths.items():
+        rerun_table = pq.ParquetFile(path).read()
+        assert rerun_table.schema.equals(first_tables[location].schema)
+        assert rerun_table.to_pylist() == first_tables[location].to_pylist()
+
     code, gold = _call(
         monkeypatch,
         capsys,
@@ -238,4 +269,13 @@ def test_mocked_multi_location_ingest_batch_gold(tmp_path, monkeypatch, capsys) 
         summary.results[0].extraction_id,
     )
     assert code == 0
-    assert pq.ParquetFile(gold[0]["output_path"]).read().to_pylist()[0]["expected_hours"] == 25
+    gold_row = pq.ParquetFile(gold[0]["output_path"]).read().to_pylist()[0]
+    manifest = [json.loads(line) for line in settings.manifest_path.read_text().splitlines()]
+    selected_record = next(
+        record for record in manifest if record["extraction_id"] == summary.results[0].extraction_id
+    )
+    assert gold_row["expected_hours"] == 25
+    assert gold_row["run_id"] == summary.run_id
+    assert gold_row["extraction_id"] == selected_record["extraction_id"]
+    assert gold_row["location_id"] == selected_record["location_id"] == "iasi"
+    assert gold_row["bronze_checksum_sha256"] == selected_record["response_checksum_sha256"]
