@@ -1,6 +1,6 @@
 # E.ON Energy Weather Intelligence Pipeline
 
-A local Python weather pipeline for grid-load forecasting and renewable-generation planning. It retrieves immutable, multi-location Open-Meteo Bronze data, cleans each successful location independently, calculates daily energy-relevant metrics, and produces partitioned analyst-ready reports.
+A local Python weather pipeline for grid-load forecasting and renewable-generation planning. It retrieves immutable, multi-location Open-Meteo Bronze data and supports a report-producing CSV workflow and an offline, extraction-specific Parquet workflow.
 
 ## Pipeline flow
 
@@ -10,11 +10,16 @@ Open-Meteo forecast (all configured locations)
   -> Silver: location-partitioned weather_cleaned.csv
   -> Gold: location-partitioned weather_daily_summary.csv
   -> Delivery: location-partitioned analyst_report.md
+
+Offline workflow (forecast or historical, selected extraction)
+  -> Bronze: manifest-indexed raw JSON
+  -> Silver: <extraction-id>.parquet
+  -> Gold: <extraction-id>.parquet
 ```
 
-Silver removes rows missing a timestamp, temperature, wind speed, or radiation. Gold retains the established calculations: daily average temperature, maximum wind speed, and summed direct radiation.
+In the `run` workflow, Silver removes rows missing a timestamp, temperature, wind speed, or radiation. Its Gold CSV groups UTC timestamps by date and reports daily average temperature, maximum wind speed, and summed direct radiation.
 
-The separate offline `transform` command also writes validated, typed Silver Parquet. It does not change the CSV, Gold, or report paths used by `run`.
+The offline `transform` and `aggregate` commands write validated, typed Silver and Gold Parquet for individual extractions. Gold Parquet uses the configured location's local calendar day and includes coverage and energy-planning indicators. These commands do not produce an analyst report or change the CSV outputs used by `run`.
 
 ## Setup and execution
 
@@ -28,12 +33,15 @@ uv run weather-pipeline run
 
 Use `uv run weather-pipeline --help` to see available commands. `uv run python main.py` remains available as a compatibility entry point.
 
-For offline processing, run `ingest`, copy the `run_id` from its completion log, then transform every successful extraction in that run:
+For offline processing, run `ingest`, copy the `run_id` from its completion log, then transform every successful extraction in that run. Choose an `extraction_id` from the transform output to create its daily Gold Parquet:
 
 ```bash
 uv run weather-pipeline ingest
 uv run weather-pipeline transform --run-id <run-id>
+uv run weather-pipeline aggregate --extraction-id <extraction-id>
 ```
+
+`aggregate` currently accepts one extraction ID at a time. Repeat it for each successful extraction you want to aggregate.
 
 ## Production-style ingestion
 
@@ -137,14 +145,15 @@ Configuration is read from environment variables or an optional `.env` file. Cop
 | `WEATHER_PIPELINE_API_BASE_URL` | Open-Meteo forecast URL | Forecast endpoint |
 | `WEATHER_PIPELINE_ARCHIVE_API_BASE_URL` | Open-Meteo archive URL | Historical endpoint |
 | `WEATHER_PIPELINE_LOCATIONS_FILE` | `config/locations.yaml` | Multi-location catalogue |
+| `WEATHER_PIPELINE_PROJECT_ROOT` | Repository root | Base directory for relative configuration and output paths |
 | `WEATHER_PIPELINE_MANIFEST_PATH` | `data/bronze/manifest.jsonl` | Append-only extraction metadata |
 | `WEATHER_PIPELINE_CONNECT_TIMEOUT_SECONDS` / `READ_TIMEOUT_SECONDS` | `5` / `30` | HTTP timeout values |
 | `WEATHER_PIPELINE_MAX_RETRIES` | `3` | Retries for transient request failures |
 | `WEATHER_PIPELINE_RETRY_BACKOFF_SECONDS` | `1` | Initial exponential-backoff delay |
 | `WEATHER_PIPELINE_MAX_RETRY_AFTER_SECONDS` | `300` | Maximum provider-directed wait; longer rate limits fail explicitly rather than being retried early |
 | `WEATHER_PIPELINE_FORECAST_DAYS` | `7` | Default forecast horizon, 1–16 days |
-| `WEATHER_PIPELINE_LATITUDE` / `LONGITUDE` | Iași coordinates | Requested location |
-| `WEATHER_PIPELINE_TIMEZONE` | `GMT` | Open-Meteo response timezone |
+| `WEATHER_PIPELINE_LATITUDE` / `LONGITUDE` | Iași coordinates | Legacy single-location settings; multi-location ingestion uses `config/locations.yaml` |
+| `WEATHER_PIPELINE_TIMEZONE` | `GMT` | Legacy setting; ingestion requests UTC (`GMT`) and uses each configured location's timezone for provenance |
 | `WEATHER_PIPELINE_BRONZE_DIR` | `data/bronze` | Raw JSON output directory |
 | `WEATHER_PIPELINE_SILVER_DIR` | `data/silver` | Clean CSV and offline Parquet output directory |
 | `WEATHER_PIPELINE_GOLD_DIR` | `data/gold` | Daily summary output directory |
