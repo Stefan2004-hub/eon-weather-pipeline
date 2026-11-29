@@ -14,6 +14,8 @@ Open-Meteo forecast (all configured locations)
 
 Silver removes rows missing a timestamp, temperature, wind speed, or radiation. Gold retains the established calculations: daily average temperature, maximum wind speed, and summed direct radiation.
 
+The separate offline `transform` command also writes validated, typed Silver Parquet. It does not change the CSV, Gold, or report paths used by `run`.
+
 ## Setup and execution
 
 Requires Python 3.12+ and [uv](https://docs.astral.sh/uv/).
@@ -55,6 +57,32 @@ data/bronze/source=open_meteo/dataset=forecast/location=iasi/
 
 Weather valid times are requested as Unix seconds in UTC. The configured IANA location timezone is retained as provenance for later local-day aggregation. Forecast issue time is recorded as unavailable because this Open-Meteo integration does not expose a dependable issue timestamp.
 
+## Offline Bronze to Silver Parquet
+
+Choose an extraction ID from a `SUCCESS` record in `data/bronze/manifest.jsonl`, then run:
+
+```bash
+uv run weather-pipeline transform --extraction-id <extraction-id>
+```
+
+For example, if the manifest contains `"extraction_id":"abc123"`, run `uv run weather-pipeline transform --extraction-id abc123`. This command reads only local Bronze files and makes no Open-Meteo request. The manifest is authoritative: an ID absent from it cannot be transformed, even if a Bronze payload and sidecar exist. The command prints one JSON result with the outcome, row counts, output path, warnings, and errors. Failures return a nonzero exit code.
+
+Output is written to `data/silver/source=open_meteo/dataset=<forecast|historical>/location=<location-id>/<extraction-id>.parquet`, or under the configured Silver directory. Rerunning the same extraction replaces that file atomically; a different forecast extraction retains its own file even when valid hours overlap. Bronze remains read-only.
+
+| Silver column | Arrow type | Nullable | Meaning |
+| --- | --- | --- | --- |
+| `source`, `dataset`, `location_id`, `location_timezone` | string | No | Source and location provenance |
+| `run_id`, `extraction_id`, `bronze_checksum_sha256` | string | No | Lineage to the manifest and original Bronze bytes |
+| `retrieved_at_utc`, `weather_valid_time_utc` | timestamp[us, UTC] | No | Retrieval and weather valid times |
+| `forecast_issue_time_utc` | timestamp[us, UTC] | Yes | Issue time if valid metadata supplies it; distinct from retrieval time |
+| `temperature_c` | float64 | Yes | Temperature, °C |
+| `wind_speed_ms` | float64 | Yes | Wind speed, m/s |
+| `direct_radiation_w_m2` | float64 | Yes | Direct radiation, W/m² |
+
+Measurement units are also stored in the corresponding Arrow field metadata. Forecast row identity is source, location, valid time, and extraction ID. Historical valid hours must be unique by source, location, and valid time within an extraction; overlapping historical extractions can contain the same logical hour and are not reconciled in this slice.
+
+The command verifies the manifest, sidecar, and Bronze checksum; validates arrays, units, timestamps, numeric values, and duplicate hours; then sorts rows by UTC valid time. Null measurements remain null. It reports missing whole hours **between** the first and last timestamps and counts null measurements as warnings, without filling them. Missing hours at the request window boundaries are not detected. Invalid input produces no new Parquet file.
+
 ## Configuration
 
 Configuration is read from environment variables or an optional `.env` file. Copy `.env.example` and adjust it locally; never commit `.env`.
@@ -73,7 +101,7 @@ Configuration is read from environment variables or an optional `.env` file. Cop
 | `WEATHER_PIPELINE_LATITUDE` / `LONGITUDE` | Iași coordinates | Requested location |
 | `WEATHER_PIPELINE_TIMEZONE` | `GMT` | Open-Meteo response timezone |
 | `WEATHER_PIPELINE_BRONZE_DIR` | `data/bronze` | Raw JSON output directory |
-| `WEATHER_PIPELINE_SILVER_DIR` | `data/silver` | Clean CSV output directory |
+| `WEATHER_PIPELINE_SILVER_DIR` | `data/silver` | Clean CSV and offline Parquet output directory |
 | `WEATHER_PIPELINE_GOLD_DIR` | `data/gold` | Daily summary output directory |
 | `WEATHER_PIPELINE_REPORT_PATH` | `data/analyst_report.md` | Markdown report location |
 | `WEATHER_PIPELINE_LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, or `ERROR` |
