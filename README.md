@@ -112,8 +112,15 @@ Gold is stored at `data/gold/source=open_meteo/dataset=<forecast|historical>/loc
 | `temperature_valid_count`, `wind_valid_count` | non-null int32 | Non-null samples for each metric |
 | `temperature_avg_c`, `temperature_min_c`, `temperature_max_c` | nullable float64 | Temperature statistics, °C |
 | `wind_avg_ms`, `wind_max_ms` | nullable float64 | Wind statistics, m/s |
+| `direct_solar_irradiation_kwh_m2` | nullable float64 | Complete-day direct irradiation on a horizontal plane, kWh/m² |
+| `direct_radiation_covered_seconds` | non-null int32 | Seconds covered by non-null direct-radiation intervals, s |
+| `direct_radiation_coverage_fraction` | non-null float64 | Covered seconds divided by actual local-day duration |
 
 `expected_hours` counts whole-hour UTC timestamps from one local midnight up to the next, so Bucharest daylight-saving days have 23 or 25 hours. Received hours count rows even when measurements are null; each metric uses its own non-null count and returns null statistics if no valid sample exists. Gold writes a row only for a local date with at least one received hour. Wholly absent dates have no row, and edge dates use full-day expected hours.
+
+For both the [Open-Meteo Forecast API](https://open-meteo.com/en/docs) and [Historical Weather API](https://open-meteo.com/en/docs/historical-weather-api), `direct_radiation` is the mean direct solar radiation on a horizontal plane over the **preceding hour**. A value at UTC time `t` therefore covers `[t − 1 hour, t)`. Gold converts each overlap with a local day using `radiation W/m² × overlap seconds ÷ 3,600,000`; a full hour at 500 W/m² contributes 0.5 kWh/m². When local midnight splits a UTC hour, the hourly mean is assumed uniform within that hour and allocated in proportion to each day's overlap. A reading ending exactly at midnight belongs to the preceding day.
+
+Gold reports an irradiation total only when non-null intervals cover the entire local day, measured between successive local midnights in UTC. Zero radiation is valid coverage and can produce a `0.0` total. Missing timestamps or null radiation reduce `direct_radiation_coverage_fraction` and make the total null. Weather coverage and `is_partial` retain their separate timestamp-based meaning: an extraction can contain every weather timestamp for a day but lack the next-midnight radiation reading needed to complete its final hour. Radiation from an adjacent timestamp may complete an existing Gold date, but it never creates a date without a weather timestamp.
 
 ## Configuration
 

@@ -45,6 +45,18 @@ GOLD_SCHEMA = pa.schema(
         pa.field("wind_valid_count", pa.int32(), nullable=False),
         pa.field("wind_avg_ms", pa.float64()),
         pa.field("wind_max_ms", pa.float64()),
+        pa.field(
+            "direct_solar_irradiation_kwh_m2",
+            pa.float64(),
+            metadata={b"unit": b"kWh/m\xc2\xb2"},
+        ),
+        pa.field(
+            "direct_radiation_covered_seconds",
+            pa.int32(),
+            nullable=False,
+            metadata={b"unit": b"s"},
+        ),
+        pa.field("direct_radiation_coverage_fraction", pa.float64(), nullable=False),
     ]
 )
 
@@ -123,6 +135,7 @@ def aggregate_extraction(settings: Settings, extraction_id: str) -> AggregateRes
         "forecast_issue_time_utc": issue_time,
     }
     days: dict[date, list[dict[str, object]]] = defaultdict(list)
+    radiation_by_interval_end: dict[datetime, float] = {}
     seen: set[datetime] = set()
     for row in table.to_pylist():
         if any(row[key] != value for key, value in expected.items()):
@@ -139,6 +152,8 @@ def aggregate_extraction(settings: Settings, extraction_id: str) -> AggregateRes
             value = row[metric]
             if value is not None and not math.isfinite(value):
                 raise GoldValidationError(f"non-finite {metric} in Silver")
+        if row["direct_radiation_w_m2"] is not None:
+            radiation_by_interval_end[valid_time] = row["direct_radiation_w_m2"]
         days[valid_time.astimezone(timezone).date()].append(row)
 
     output = []
@@ -151,6 +166,22 @@ def aggregate_extraction(settings: Settings, extraction_id: str) -> AggregateRes
             raise GoldValidationError(f"invalid hourly coverage on {local_date}")
         temperatures = [row["temperature_c"] for row in rows if row["temperature_c"] is not None]
         winds = [row["wind_speed_ms"] for row in rows if row["wind_speed_ms"] is not None]
+        day_seconds = int((end - start).total_seconds())
+        covered_seconds = 0
+        irradiation = 0.0
+        interval_end = start.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
+        last_interval_end = end.replace(minute=0, second=0, microsecond=0)
+        if last_interval_end < end:
+            last_interval_end += timedelta(hours=1)
+        while interval_end <= last_interval_end:
+            radiation = radiation_by_interval_end.get(interval_end)
+            if radiation is not None:
+                overlap_start = max(start, interval_end - timedelta(hours=1))
+                overlap_end = min(end, interval_end)
+                overlap_seconds = max(0, int((overlap_end - overlap_start).total_seconds()))
+                covered_seconds += overlap_seconds
+                irradiation += radiation * overlap_seconds / 3_600_000
+            interval_end += timedelta(hours=1)
         output.append(
             {
                 **expected,
@@ -168,6 +199,11 @@ def aggregate_extraction(settings: Settings, extraction_id: str) -> AggregateRes
                 "wind_valid_count": len(winds),
                 "wind_avg_ms": sum(winds) / len(winds) if winds else None,
                 "wind_max_ms": max(winds) if winds else None,
+                "direct_solar_irradiation_kwh_m2": (
+                    irradiation if covered_seconds == day_seconds else None
+                ),
+                "direct_radiation_covered_seconds": covered_seconds,
+                "direct_radiation_coverage_fraction": covered_seconds / day_seconds,
             }
         )
     destination = settings.gold_dir / relative

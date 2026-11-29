@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
 import pyarrow as pa
@@ -46,6 +46,232 @@ def _day_payload(day: date, *, missing: set[int] | None = None) -> dict:
         },
         "hourly_units": payload()["hourly_units"],
     }
+
+
+def _radiation_payload(times: list[datetime], values: list[float | None]) -> dict:
+    return {
+        "hourly": {
+            "time": [int(value.timestamp()) for value in times],
+            "temperature_2m": [10.0] * len(times),
+            "wind_speed_10m": [2.0] * len(times),
+            "direct_radiation": values,
+        },
+        "hourly_units": payload()["hourly_units"],
+    }
+
+
+def _seed_radiation(
+    root: Path,
+    times: list[datetime],
+    values: list[float | None],
+    *,
+    timezone: str = "Europe/Bucharest",
+    extraction_id: str = "extract1",
+    dataset: str = "forecast",
+) -> Settings:
+    settings, bronze, record = seed(
+        root, extraction_id, dataset=dataset, data=_radiation_payload(times, values)
+    )
+    if timezone != "Europe/Bucharest":
+        record["location_timezone"] = timezone
+        bronze.with_suffix(".metadata.json").write_text(json.dumps(record))
+        records = [json.loads(line) for line in settings.manifest_path.read_text().splitlines()]
+        records[-1] = record
+        settings.manifest_path.write_text("\n".join(json.dumps(item) for item in records) + "\n")
+    return settings
+
+
+def _aggregate_rows(
+    monkeypatch, capsys, root: Path, extraction_id: str = "extract1"
+) -> tuple[Path, list[dict]]:
+    assert _call(monkeypatch, capsys, root, "transform", "--extraction-id", extraction_id)[0] == 0
+    code, result = _call(monkeypatch, capsys, root, "aggregate", "--extraction-id", extraction_id)
+    assert code == 0
+    path = Path(result[0]["output_path"])
+    return path, pq.ParquetFile(path).read().to_pylist()
+
+
+@pytest.mark.parametrize("dataset", ["forecast", "historical"])
+@pytest.mark.parametrize("radiation", [100.0, 0.0])
+def test_irradiation_through_ingestion_and_gold(
+    tmp_path, monkeypatch, capsys, dataset: str, radiation: float
+) -> None:
+    day = date(2026, 10, 15)
+    zone = ZoneInfo("Europe/Bucharest")
+    start = datetime.combine(day, datetime.min.time(), zone).astimezone(UTC)
+    times = [start + timedelta(hours=hour) for hour in range(25)]
+    data = _radiation_payload(times, [radiation] * len(times))
+    client = Mock()
+    client.get_json.return_value = ApiResponse(200, json.dumps(data).encode(), data, 1)
+    settings = Settings(project_root=tmp_path)
+    summary = run_ingestion(
+        settings,
+        (Location("iasi", "Iasi", 47, 27, "Europe/Bucharest"),),
+        dataset=dataset,
+        forecast_days=1 if dataset == "forecast" else None,
+        start_date=day if dataset == "historical" else None,
+        end_date=day if dataset == "historical" else None,
+        logger=get_logger(__name__, "irradiation"),
+        client=client,
+    )
+    assert summary.status == "COMPLETED"
+    extraction_id = summary.results[0].extraction_id
+    path, rows = _aggregate_rows(monkeypatch, capsys, tmp_path, extraction_id)
+    row = next(row for row in rows if row["local_date"] == day)
+    assert row["direct_solar_irradiation_kwh_m2"] == pytest.approx(radiation * 24 / 1000)
+    assert row["direct_radiation_covered_seconds"] == 86_400
+    assert row["direct_radiation_coverage_fraction"] == 1.0
+    assert row["coverage_fraction"] == 1.0
+    schema = pq.ParquetFile(path).schema_arrow
+    assert schema.field("direct_solar_irradiation_kwh_m2").type == pa.float64()
+    assert schema.field("direct_solar_irradiation_kwh_m2").nullable
+    assert schema.field("direct_solar_irradiation_kwh_m2").metadata[b"unit"] == "kWh/m²".encode()
+    assert schema.field("direct_radiation_covered_seconds").type == pa.int32()
+    assert not schema.field("direct_radiation_covered_seconds").nullable
+    assert schema.field("direct_radiation_covered_seconds").metadata[b"unit"] == b"s"
+    assert schema.field("direct_radiation_coverage_fraction").type == pa.float64()
+    assert not schema.field("direct_radiation_coverage_fraction").nullable
+
+
+def test_radiation_coverage_can_differ_from_weather_coverage(tmp_path, monkeypatch, capsys) -> None:
+    day = date(2026, 10, 15)
+    start = datetime.combine(day, datetime.min.time(), ZoneInfo("Europe/Bucharest")).astimezone(UTC)
+    weather_times = [start + timedelta(hours=hour) for hour in range(24)]
+    _seed_radiation(tmp_path, weather_times, [100.0] * len(weather_times))
+    _, rows = _aggregate_rows(monkeypatch, capsys, tmp_path)
+    row = next(row for row in rows if row["local_date"] == day)
+    assert row["coverage_fraction"] == 1.0
+    assert row["is_partial"] is False
+    assert row["direct_radiation_covered_seconds"] == 23 * 3600
+    assert row["direct_radiation_coverage_fraction"] == pytest.approx(23 / 24)
+    assert row["direct_solar_irradiation_kwh_m2"] is None
+
+    missing_hour = [time for time in weather_times if time != start + timedelta(hours=12)]
+    _seed_radiation(tmp_path / "gap", missing_hour + [start + timedelta(hours=24)], [100.0] * 24)
+    _, gap_rows = _aggregate_rows(monkeypatch, capsys, tmp_path / "gap")
+    gap = next(row for row in gap_rows if row["local_date"] == day)
+    assert gap["coverage_fraction"] == pytest.approx(23 / 24)
+    assert gap["direct_radiation_covered_seconds"] == 23 * 3600
+    assert gap["direct_solar_irradiation_kwh_m2"] is None
+
+    _seed_radiation(
+        tmp_path / "null",
+        weather_times + [start + timedelta(hours=24)],
+        [100.0] * 12 + [None] + [100.0] * 12,
+    )
+    _, null_rows = _aggregate_rows(monkeypatch, capsys, tmp_path / "null")
+    null_row = next(row for row in null_rows if row["local_date"] == day)
+    assert null_row["coverage_fraction"] == 1.0
+    assert null_row["direct_radiation_covered_seconds"] == 23 * 3600
+    assert null_row["direct_solar_irradiation_kwh_m2"] is None
+
+    _seed_radiation(tmp_path / "all-null", weather_times, [None] * 24)
+    _, all_null_rows = _aggregate_rows(monkeypatch, capsys, tmp_path / "all-null")
+    all_null = next(row for row in all_null_rows if row["local_date"] == day)
+    assert all_null["direct_radiation_covered_seconds"] == 0
+    assert all_null["direct_radiation_coverage_fraction"] == 0.0
+    assert all_null["direct_solar_irradiation_kwh_m2"] is None
+
+
+@pytest.mark.parametrize(("day", "hours"), [(date(2026, 3, 29), 23), (date(2026, 10, 25), 25)])
+def test_complete_radiation_on_bucharest_dst_days(
+    tmp_path, monkeypatch, capsys, day, hours
+) -> None:
+    zone = ZoneInfo("Europe/Bucharest")
+    start = datetime.combine(day, datetime.min.time(), zone).astimezone(UTC)
+    times = [start + timedelta(hours=hour) for hour in range(hours + 1)]
+    _seed_radiation(tmp_path, times, [100.0] * len(times))
+    _, rows = _aggregate_rows(monkeypatch, capsys, tmp_path)
+    row = next(row for row in rows if row["local_date"] == day)
+    assert row["direct_radiation_covered_seconds"] == hours * 3600
+    assert row["direct_radiation_coverage_fraction"] == 1.0
+    assert row["direct_solar_irradiation_kwh_m2"] == pytest.approx(hours / 10)
+
+
+def test_exact_midnight_reading_belongs_to_previous_day(tmp_path, monkeypatch, capsys) -> None:
+    day = date(2026, 10, 15)
+    zone = ZoneInfo("Europe/Bucharest")
+    start = datetime.combine(day, datetime.min.time(), zone).astimezone(UTC)
+    times = [start + timedelta(hours=hour) for hour in range(49)]
+    radiation = [100.0] * len(times)
+    radiation[24] = 200.0  # The interval ends exactly at the next local midnight.
+    radiation[25] = 300.0  # The following interval belongs to the next date.
+    _seed_radiation(tmp_path, times, radiation)
+    _, rows = _aggregate_rows(monkeypatch, capsys, tmp_path)
+    by_date = {row["local_date"]: row for row in rows}
+    assert by_date[day]["direct_solar_irradiation_kwh_m2"] == pytest.approx(2.5)
+    assert by_date[day + timedelta(days=1)]["direct_solar_irradiation_kwh_m2"] == pytest.approx(2.6)
+    assert by_date[day]["direct_radiation_coverage_fraction"] == 1.0
+    assert by_date[day + timedelta(days=1)]["direct_radiation_coverage_fraction"] == 1.0
+
+
+def test_fractional_midnight_splits_radiation_interval(tmp_path, monkeypatch, capsys) -> None:
+    day = date(2026, 10, 15)
+    zone = ZoneInfo("Asia/Kolkata")
+    start = datetime.combine(day, datetime.min.time(), zone).astimezone(UTC)
+    first_end = start.replace(minute=0) + timedelta(hours=1)
+    times = [first_end + timedelta(hours=hour) for hour in range(49)]
+    radiation = [100.0] * len(times)
+    radiation[23] = 200.0  # Full hour before the boundary interval.
+    radiation[24] = 300.0  # Half hour on each side of midnight.
+    radiation[25] = 400.0  # Full hour after the boundary interval.
+    _seed_radiation(tmp_path, times, radiation, timezone="Asia/Kolkata")
+    _, rows = _aggregate_rows(monkeypatch, capsys, tmp_path)
+    by_date = {row["local_date"]: row for row in rows}
+    assert by_date[day]["direct_solar_irradiation_kwh_m2"] == pytest.approx(2.6)
+    assert by_date[day + timedelta(days=1)]["direct_solar_irradiation_kwh_m2"] == pytest.approx(2.8)
+    assert by_date[day]["direct_radiation_covered_seconds"] == 86_400
+    assert by_date[day + timedelta(days=1)]["direct_radiation_covered_seconds"] == 86_400
+
+
+def test_radiation_interval_does_not_create_gold_date(tmp_path, monkeypatch, capsys) -> None:
+    day = date(2026, 10, 15)
+    next_midnight = datetime.combine(
+        day + timedelta(days=1), datetime.min.time(), ZoneInfo("Europe/Bucharest")
+    ).astimezone(UTC)
+    _seed_radiation(tmp_path, [next_midnight], [100.0])
+    _, rows = _aggregate_rows(monkeypatch, capsys, tmp_path)
+    assert [row["local_date"] for row in rows] == [day + timedelta(days=1)]
+    assert rows[0]["direct_solar_irradiation_kwh_m2"] is None
+
+
+def test_overlapping_forecast_extractions_keep_radiation_isolated_and_rerun(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    day = date(2026, 10, 15)
+    start = datetime.combine(day, datetime.min.time(), ZoneInfo("Europe/Bucharest")).astimezone(UTC)
+    times = [start + timedelta(hours=hour) for hour in range(25)]
+    _seed_radiation(tmp_path, times, [100.0] * 25)
+    _seed_radiation(tmp_path, times, [200.0] * 25, extraction_id="extract2")
+    paths = []
+    for extraction_id, expected in (("extract1", 2.4), ("extract2", 4.8)):
+        path, rows = _aggregate_rows(monkeypatch, capsys, tmp_path, extraction_id)
+        row = next(row for row in rows if row["local_date"] == day)
+        assert row["extraction_id"] == extraction_id
+        assert row["direct_solar_irradiation_kwh_m2"] == pytest.approx(expected)
+        original = path.read_bytes()
+        if extraction_id == "extract1":
+            legacy = (
+                pq.ParquetFile(path)
+                .read()
+                .drop(
+                    [
+                        "direct_solar_irradiation_kwh_m2",
+                        "direct_radiation_covered_seconds",
+                        "direct_radiation_coverage_fraction",
+                    ]
+                )
+            )
+            pq.write_table(legacy, path)
+            assert "direct_solar_irradiation_kwh_m2" not in pq.ParquetFile(path).schema_arrow.names
+        code, rerun = _call(
+            monkeypatch, capsys, tmp_path, "aggregate", "--extraction-id", extraction_id
+        )
+        assert code == 0 and Path(rerun[0]["output_path"]) == path
+        assert path.read_bytes() == original
+        assert "direct_solar_irradiation_kwh_m2" in pq.ParquetFile(path).schema_arrow.names
+        paths.append(path)
+    assert len(set(paths)) == 2
 
 
 @pytest.mark.parametrize(("day", "hours"), [(date(2026, 3, 29), 23), (date(2026, 10, 25), 25)])
