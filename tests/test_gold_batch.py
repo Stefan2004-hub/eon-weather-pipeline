@@ -48,6 +48,30 @@ def _day_payload(day: date, *, missing: set[int] | None = None) -> dict:
     }
 
 
+def _indicator_payload(
+    day: date,
+    temperatures: list[float | None],
+    winds: list[float | None],
+    *,
+    missing: set[int] | None = None,
+) -> dict:
+    zone = ZoneInfo("Europe/Bucharest")
+    start = datetime.combine(day, datetime.min.time(), zone).astimezone(UTC)
+    end = datetime.combine(day + timedelta(days=1), datetime.min.time(), zone).astimezone(UTC)
+    hours = int((end - start).total_seconds() // 3600)
+    assert len(temperatures) == len(winds) == hours
+    indices = [i for i in range(hours) if i not in (missing or set())]
+    return {
+        "hourly": {
+            "time": [int((start + timedelta(hours=i)).timestamp()) for i in indices],
+            "temperature_2m": [temperatures[i] for i in indices],
+            "wind_speed_10m": [winds[i] for i in indices],
+            "direct_radiation": [0.0 for _ in indices],
+        },
+        "hourly_units": payload()["hourly_units"],
+    }
+
+
 def _radiation_payload(times: list[datetime], values: list[float | None]) -> dict:
     return {
         "hourly": {
@@ -89,6 +113,119 @@ def _aggregate_rows(
     assert code == 0
     path = Path(result[0]["output_path"])
     return path, pq.ParquetFile(path).read().to_pylist()
+
+
+@pytest.mark.parametrize("dataset", ["forecast", "historical"])
+@pytest.mark.parametrize(
+    ("temperatures", "winds", "heating", "cooling", "windy"),
+    [
+        ([10.0] * 24, [9.0] * 8 + [10.0] * 8 + [11.0] * 8, 8.0, 0.0, 16),
+        ([25.0] * 24, [9.0] * 24, 0.0, 3.0, 0),
+        ([18.0] * 24, [10.0] * 24, 0.0, 0.0, 24),
+        ([22.0] * 24, [10.0] * 24, 0.0, 0.0, 24),
+        ([10.0] * 12 + [30.0] * 12, [10.0] * 24, 0.0, 0.0, 24),
+    ],
+)
+def test_complete_day_indicators(
+    tmp_path, monkeypatch, capsys, dataset, temperatures, winds, heating, cooling, windy
+) -> None:
+    day = date(2026, 10, 15)
+    settings, _, record = seed(
+        tmp_path, dataset=dataset, data=_indicator_payload(day, temperatures, winds)
+    )
+    path, rows = _aggregate_rows(monkeypatch, capsys, tmp_path)
+    row = rows[0]
+    assert row["temperature_avg_c"] == sum(temperatures) / 24
+    assert row["heating_degree_days_c_day"] == heating
+    assert row["cooling_degree_days_c_day"] == cooling
+    assert row["windy_hour_count"] == windy
+    assert row["bronze_checksum_sha256"] == record["response_checksum_sha256"]
+    assert row["dataset"] == dataset
+    schema = pq.ParquetFile(path).schema_arrow
+    for name in ("heating_degree_days_c_day", "cooling_degree_days_c_day"):
+        field = schema.field(name)
+        assert field.type == pa.float64() and field.nullable
+        assert field.metadata == {b"unit": "°C·day".encode()}
+    field = schema.field("windy_hour_count")
+    assert field.type == pa.int32() and field.nullable
+    assert field.metadata == {b"unit": b"hourly samples"}
+    assert schema.metadata == {
+        b"heating_base_c": str(settings.heating_base_c).encode(),
+        b"cooling_base_c": str(settings.cooling_base_c).encode(),
+        b"windy_threshold_ms": str(settings.windy_threshold_ms).encode(),
+    }
+
+
+@pytest.mark.parametrize("missing", [{12}, set()])
+@pytest.mark.parametrize("null_metric", ["temperature", "wind", None])
+def test_indicator_completeness_independent(
+    tmp_path, monkeypatch, capsys, missing, null_metric
+) -> None:
+    temperatures = [10.0] * 24
+    winds = [10.0] * 24
+    if null_metric == "temperature":
+        temperatures[4] = None
+    if null_metric == "wind":
+        winds[4] = None
+    seed(
+        tmp_path,
+        data=_indicator_payload(date(2026, 10, 15), temperatures, winds, missing=missing),
+    )
+    _, rows = _aggregate_rows(monkeypatch, capsys, tmp_path)
+    row = rows[0]
+    assert (row["heating_degree_days_c_day"], row["cooling_degree_days_c_day"]) == (
+        (8.0, 0.0) if not missing and null_metric != "temperature" else (None, None)
+    )
+    assert row["windy_hour_count"] == (24 if not missing and null_metric != "wind" else None)
+
+
+@pytest.mark.parametrize(("day", "hours"), [(date(2026, 3, 29), 23), (date(2026, 10, 25), 25)])
+def test_indicator_dst_full_days(tmp_path, monkeypatch, capsys, day, hours) -> None:
+    seed(tmp_path, data=_indicator_payload(day, [10.0] * hours, [10.0] * hours))
+    path, rows = _aggregate_rows(monkeypatch, capsys, tmp_path)
+    assert len(rows) == 1
+    row = rows[0]
+    assert (row["expected_hours"], row["windy_hour_count"]) == (hours, hours)
+    assert (row["heating_degree_days_c_day"], row["cooling_degree_days_c_day"]) == (8.0, 0.0)
+    if hours == 25:
+        silver = next(Settings(project_root=tmp_path).silver_dir.rglob("*.parquet"))
+        times = pq.ParquetFile(silver).read().column("weather_valid_time_utc").to_pylist()
+        repeated = [
+            time for time in times if time.astimezone(ZoneInfo("Europe/Bucharest")).hour == 3
+        ]
+        assert len(repeated) == 2 and repeated[0] != repeated[1]
+    assert pq.ParquetFile(path).read().num_rows == 1
+
+
+def test_indicator_reaggregate_upgrades_older_gold_and_settings(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    seed(
+        tmp_path, data=_indicator_payload(date(2026, 10, 15), [10.0] * 24, [0.0] * 12 + [10.0] * 12)
+    )
+    path, rows = _aggregate_rows(monkeypatch, capsys, tmp_path)
+    assert (rows[0]["heating_degree_days_c_day"], rows[0]["windy_hour_count"]) == (8.0, 12)
+    old = (
+        pq.ParquetFile(path)
+        .read()
+        .drop(["heating_degree_days_c_day", "cooling_degree_days_c_day", "windy_hour_count"])
+        .replace_schema_metadata(None)
+    )
+    pq.write_table(old, path)
+    monkeypatch.setenv("WEATHER_PIPELINE_HEATING_BASE_C", "12")
+    monkeypatch.setenv("WEATHER_PIPELINE_COOLING_BASE_C", "8")
+    monkeypatch.setenv("WEATHER_PIPELINE_WINDY_THRESHOLD_MS", "0")
+    code, result = _call(monkeypatch, capsys, tmp_path, "aggregate", "--extraction-id", "extract1")
+    assert code == 0 and Path(result[0]["output_path"]) == path
+    upgraded = pq.ParquetFile(path).read()
+    assert upgraded.schema.metadata == {
+        b"heating_base_c": b"12.0",
+        b"cooling_base_c": b"8.0",
+        b"windy_threshold_ms": b"0.0",
+    }
+    row = upgraded.to_pylist()[0]
+    assert (row["heating_degree_days_c_day"], row["cooling_degree_days_c_day"]) == (2.0, 2.0)
+    assert row["windy_hour_count"] == 24
 
 
 @pytest.mark.parametrize("dataset", ["forecast", "historical"])

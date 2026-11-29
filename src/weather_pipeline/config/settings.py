@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -39,8 +40,18 @@ class Settings(BaseSettings):
     bronze_dir: Path = Path("data/bronze")
     silver_dir: Path = Path("data/silver")
     gold_dir: Path = Path("data/gold")
+    heating_base_c: float = 18
+    cooling_base_c: float = 22
+    windy_threshold_ms: float = Field(default=10, ge=0)
     report_path: Path = Path("data/analyst_report.md")
     log_level: str = "INFO"
+
+    @field_validator("heating_base_c", "cooling_base_c", "windy_threshold_ms")
+    @classmethod
+    def validate_finite_indicator_setting(cls, value: float) -> float:
+        if not math.isfinite(value):
+            raise ValueError("must be finite")
+        return value
 
     @field_validator("project_root", mode="before")
     @classmethod
