@@ -28,6 +28,13 @@ uv run weather-pipeline run
 
 Use `uv run weather-pipeline --help` to see available commands. `uv run python main.py` remains available as a compatibility entry point.
 
+For offline processing, run `ingest`, copy the `run_id` from its completion log, then transform every successful extraction in that run:
+
+```bash
+uv run weather-pipeline ingest
+uv run weather-pipeline transform --run-id <run-id>
+```
+
 ## Production-style ingestion
 
 The default `run` command uses the production ingestion engine for every configured location. It continues processing successful locations after isolated ingestion failures and returns a non-zero exit code for a partial or failed run. `ingest` remains available when only raw Bronze extraction is wanted.
@@ -53,7 +60,7 @@ data/bronze/source=open_meteo/dataset=forecast/location=iasi/
   ingestion_date=2026-10-12/<extraction-id>.json
 ```
 
-`data/bronze/manifest.jsonl` records every successful or failed attempt, including the request, retrieval time, total duration, attempt count, response checksum, HTTP status when available, units, and Bronze file path. Each successful payload has an adjacent atomic metadata record for recovery if the manifest index cannot be written. A manifest-index failure is reported as `FAILED_UNTRACEABLE` and is never silently treated as success.
+`data/bronze/manifest.jsonl` records every successful or failed attempt, including the request, retrieval time, total duration, attempt count, response checksum, HTTP status when available, units, and Bronze file path. Each successful payload has an adjacent atomic metadata record for recovery if the manifest index cannot be written. A manifest-index failure is reported as `FAILED_UNTRACEABLE` and is never silently treated as success. The completion log includes the run ID and each failed location's status. Offline replay can report only failures recorded in the manifest; `FAILED_UNTRACEABLE` cannot be replayed from its run ID.
 
 Weather valid times are requested as Unix seconds in UTC. The configured IANA location timezone is retained as provenance for later local-day aggregation. Forecast issue time is recorded as unavailable because this Open-Meteo integration does not expose a dependable issue timestamp.
 
@@ -82,6 +89,31 @@ Output is written to `data/silver/source=open_meteo/dataset=<forecast|historical
 Measurement units are also stored in the corresponding Arrow field metadata. Forecast row identity is source, location, valid time, and extraction ID. Historical valid hours must be unique by source, location, and valid time within an extraction; overlapping historical extractions can contain the same logical hour and are not reconciled in this slice.
 
 The command verifies the manifest, sidecar, and Bronze checksum; validates arrays, units, timestamps, numeric values, and duplicate hours; then sorts rows by UTC valid time. Null measurements remain null. It reports missing whole hours **between** the first and last timestamps and counts null measurements as warnings, without filling them. Missing hours at the request window boundaries are not detected. Invalid input produces no new Parquet file.
+
+`transform --run-id <run-id>` reads the manifest once and processes every `SUCCESS` extraction for that run. It prints one JSON line per entry, including `SKIPPED` for manifest-recorded ingestion failures, followed by a JSON summary with eligible, succeeded, failed, and skipped counts. An individual Silver failure does not stop other entries. Duplicate extraction IDs anywhere in the manifest stop the batch before it publishes files. The exit code is zero only when at least one extraction was eligible and all eligible transforms succeeded. `--run-id` and `--extraction-id` are required alternatives; the single-ID JSON output is unchanged.
+
+## Offline Silver to daily Gold Parquet
+
+After transforming an extraction, aggregate it without network access:
+
+```bash
+uv run weather-pipeline aggregate --extraction-id <extraction-id>
+```
+
+Gold is stored at `data/gold/source=open_meteo/dataset=<forecast|historical>/location=<location-id>/<extraction-id>.parquet`. Each extraction has its own file, so overlapping forecasts remain separate. A rerun replaces that file atomically. If Silver is missing, the error includes the exact `transform --extraction-id <extraction-id>` command. Gold validates the Silver schema, manifest lineage, UTC hour uniqueness, and metric finiteness before writing.
+
+| Gold column | Arrow type | Meaning |
+| --- | --- | --- |
+| `source`, `dataset`, `location_id`, `location_timezone`, `run_id`, `extraction_id`, `bronze_checksum_sha256` | non-null string | Extraction lineage |
+| `retrieved_at_utc`, `forecast_issue_time_utc` | timestamp[us, UTC] | Retrieval time and nullable forecast issue time |
+| `local_date` | date32 | Date in the location timezone |
+| `expected_hours`, `received_hours` | non-null int32 | Whole UTC hours in the full local day, and distinct hours present in Silver |
+| `coverage_fraction`, `is_partial` | non-null float64, bool | Received divided by expected; true when received is below expected |
+| `temperature_valid_count`, `wind_valid_count` | non-null int32 | Non-null samples for each metric |
+| `temperature_avg_c`, `temperature_min_c`, `temperature_max_c` | nullable float64 | Temperature statistics, °C |
+| `wind_avg_ms`, `wind_max_ms` | nullable float64 | Wind statistics, m/s |
+
+`expected_hours` counts whole-hour UTC timestamps from one local midnight up to the next, so Bucharest daylight-saving days have 23 or 25 hours. Received hours count rows even when measurements are null; each metric uses its own non-null count and returns null statistics if no valid sample exists. Gold writes a row only for a local date with at least one received hour. Wholly absent dates have no row, and edge dates use full-day expected hours.
 
 ## Configuration
 
