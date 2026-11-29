@@ -163,6 +163,21 @@ def test_sidecar_without_manifest_is_not_recovered(tmp_path: Path, monkeypatch, 
     assert result["errors"] == ["No successful manifest record found for extraction extract1"]
 
 
+def test_relative_bronze_path_works_outside_project(tmp_path: Path, monkeypatch, capsys) -> None:
+    project_root = tmp_path / "project"
+    settings, bronze, record = seed(project_root)
+    record["bronze_file_path"] = str(bronze.relative_to(project_root))
+    bronze.with_suffix(".metadata.json").write_text(json.dumps(record), encoding="utf-8")
+    settings.manifest_path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+
+    monkeypatch.chdir(tmp_path)
+    code, result = run_cli(monkeypatch, capsys, project_root, "extract1")
+
+    assert code == 0
+    assert result["outcome"] == "SUCCESS"
+    assert Path(result["output_path"]).exists()
+
+
 def test_duplicate_manifest_id_rejected(tmp_path: Path, monkeypatch, capsys) -> None:
     settings, _, record = seed(tmp_path)
     with settings.manifest_path.open("a", encoding="utf-8") as handle:

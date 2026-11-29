@@ -68,7 +68,7 @@ def transform_extraction(settings: Settings, extraction_id: str) -> TransformRes
     manifest = _find_manifest_record(settings.manifest_path, extraction_id)
     bronze_path = _bronze_path(settings, manifest)
     sidecar = _read_json_object(bronze_path.with_suffix(".metadata.json"), "metadata sidecar")
-    _check_metadata(manifest, sidecar, extraction_id, bronze_path)
+    _check_metadata(manifest, sidecar, extraction_id)
 
     try:
         body = bronze_path.read_bytes()
@@ -166,7 +166,7 @@ def _read_json_object(path: Path, label: str) -> dict[str, object]:
 
 
 def _check_metadata(
-    manifest: dict[str, object], sidecar: dict[str, object], extraction_id: str, path: Path
+    manifest: dict[str, object], sidecar: dict[str, object], extraction_id: str
 ) -> None:
     required = (
         "run_id",
@@ -202,8 +202,6 @@ def _check_metadata(
         r"[0-9a-f]{64}", manifest["response_checksum_sha256"]
     ):
         raise SilverValidationError("invalid Bronze SHA-256 checksum in metadata")
-    if Path(str(manifest["bronze_file_path"])).resolve() != path:
-        raise SilverValidationError("metadata Bronze path does not match the payload")
     timezone = manifest["location_timezone"]
     try:
         if not isinstance(timezone, str):
