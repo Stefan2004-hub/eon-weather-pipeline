@@ -250,17 +250,39 @@ def test_gaps_rerun_and_forecast_versions(tmp_path: Path, monkeypatch, capsys) -
     assert len(list(settings.silver_dir.rglob("*.parquet"))) == 2
 
 
-def test_failed_parquet_write_preserves_existing_file(tmp_path: Path, monkeypatch, capsys) -> None:
+@pytest.mark.parametrize("existing", [False, True], ids=["first-write", "rerun"])
+@pytest.mark.parametrize("failure", ["write", "replace"])
+def test_failed_parquet_publication(tmp_path: Path, monkeypatch, capsys, existing, failure) -> None:
     settings, _, _ = seed(tmp_path)
-    code, result = run_cli(monkeypatch, capsys, tmp_path, "extract1")
-    assert code == 0
-    path = Path(result["output_path"])
-    original = path.read_bytes()
-    with patch(
-        "weather_pipeline.transformations.parquet.pq.write_table", side_effect=OSError("disk full")
+    path = settings.silver_dir / "source=open_meteo/dataset=forecast/location=iasi/extract1.parquet"
+    original = None
+    if existing:
+        code, result = run_cli(monkeypatch, capsys, tmp_path, "extract1")
+        assert code == 0 and Path(result["output_path"]) == path
+        original = path.read_bytes()
+
+    def fail_write(_table, temporary):
+        assert temporary.parent == path.parent and temporary.suffix == ".tmp"
+        temporary.write_bytes(b"PAR1\x00")
+        raise OSError("injected write failure")
+
+    def fail_replace(temporary, destination):
+        assert temporary.parent == path.parent and temporary.suffix == ".tmp"
+        assert destination == path
+        assert pq.ParquetFile(temporary).read().num_rows == 3
+        raise OSError("injected replace failure")
+
+    with (
+        patch("weather_pipeline.transformations.parquet.pq.write_table", side_effect=fail_write)
+        if failure == "write"
+        else patch("weather_pipeline.transformations.parquet.os.replace", side_effect=fail_replace)
     ):
         code, result = run_cli(monkeypatch, capsys, tmp_path, "extract1")
     assert code == 1
-    assert "disk full" in result["errors"][0]
-    assert path.read_bytes() == original
+    assert f"injected {failure} failure" in result["errors"][0]
+    if existing:
+        assert path.read_bytes() == original
+        assert pq.ParquetFile(path).read().num_rows == 3
+    else:
+        assert not list(settings.silver_dir.rglob("*.parquet"))
     assert not list(settings.silver_dir.rglob("*.tmp"))

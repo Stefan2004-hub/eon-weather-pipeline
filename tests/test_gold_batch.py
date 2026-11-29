@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
+import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -444,9 +446,13 @@ def test_gold_gap_edge_days_versions_and_rerun(tmp_path, monkeypatch, capsys) ->
     data["hourly"]["time"].insert(0, edge)
     for metric in ("temperature_2m", "wind_speed_10m", "direct_radiation"):
         data["hourly"][metric].insert(0, 2.0)
-    seed(tmp_path, data=data)
-    seed(tmp_path, "extract2", data=data)
-    for extraction in ("extract1", "extract2"):
+    vintages = {
+        "extract1": datetime(2026, 10, 24, 12, tzinfo=UTC),
+        "extract2": datetime(2026, 10, 24, 18, tzinfo=UTC),
+    }
+    snapshots = {}
+    for extraction, issue_time in vintages.items():
+        seed(tmp_path, extraction, data=data, issue_time=issue_time.isoformat())
         assert (
             _call(monkeypatch, capsys, tmp_path, "transform", "--extraction-id", extraction)[0] == 0
         )
@@ -460,12 +466,15 @@ def test_gold_gap_edge_days_versions_and_rerun(tmp_path, monkeypatch, capsys) ->
         assert rows[0]["received_hours"] == 1 and rows[0]["expected_hours"] == 24
         assert rows[1]["received_hours"] == 23 and rows[1]["expected_hours"] == 25
         assert all(row["is_partial"] for row in rows)
+        assert {row["forecast_issue_time_utc"] for row in rows} == {issue_time}
         original = path.read_bytes()
+        snapshots[path] = original
         assert (
             _call(monkeypatch, capsys, tmp_path, "aggregate", "--extraction-id", extraction)[0] == 0
         )
         assert path.read_bytes() == original
     assert len(list(Settings(project_root=tmp_path).gold_dir.rglob("*.parquet"))) == 2
+    assert all(path.read_bytes() == original for path, original in snapshots.items())
 
 
 def test_gold_missing_invalid_silver_and_atomic_write(tmp_path, monkeypatch, capsys) -> None:
@@ -507,6 +516,45 @@ def test_gold_rejects_invalid_schema_and_duplicate_utc_hours(tmp_path, monkeypat
     code, entries = _call(monkeypatch, capsys, tmp_path, "aggregate", "--extraction-id", "extract1")
     assert code == 1 and "duplicate UTC" in entries[0]["errors"][0]
     assert not list(settings.gold_dir.rglob("*.parquet"))
+
+
+@pytest.mark.parametrize("existing_gold", [False, True], ids=["first-write", "rerun"])
+def test_gold_ignores_orphaned_silver_and_recovers_after_truncation(
+    tmp_path, monkeypatch, capsys, existing_gold
+) -> None:
+    settings, _, _ = seed(tmp_path)
+    transform = ("transform", "--extraction-id", "extract1")
+    aggregate = ("aggregate", "--extraction-id", "extract1")
+    code, entries = _call(monkeypatch, capsys, tmp_path, *transform)
+    assert code == 0
+    silver = Path(entries[0]["output_path"])
+    gold = settings.gold_dir / silver.relative_to(settings.silver_dir)
+    original = None
+    if existing_gold:
+        assert _call(monkeypatch, capsys, tmp_path, *aggregate)[0] == 0
+        original = gold.read_bytes()
+
+    # A complete temporary file can be left behind if the writer stops before replacement.
+    orphan = silver.with_name(f".{silver.name}.orphan.tmp")
+    silver.rename(orphan)
+    silver_bytes = orphan.read_bytes()
+    code, entries = _call(monkeypatch, capsys, tmp_path, *aggregate)
+    assert code == 1 and "Silver file missing" in entries[0]["errors"][0]
+    assert (gold.read_bytes() if gold.exists() else None) == original
+
+    silver.write_bytes(silver_bytes[:-8])  # Remove the footer length and trailing magic.
+    code, entries = _call(monkeypatch, capsys, tmp_path, *aggregate)
+    assert code == 1 and "cannot read Silver file" in entries[0]["errors"][0]
+    assert (gold.read_bytes() if gold.exists() else None) == original
+
+    assert _call(monkeypatch, capsys, tmp_path, *transform)[0] == 0
+    assert silver.read_bytes() == silver_bytes
+    code, entries = _call(monkeypatch, capsys, tmp_path, *aggregate)
+    assert code == 0 and Path(entries[0]["output_path"]) == gold
+    assert pq.ParquetFile(gold).read().num_rows == 1
+    if existing_gold:
+        assert gold.read_bytes() == original
+    assert orphan.read_bytes() == silver_bytes
 
 
 def test_batch_isolation_skips_failure_continues_and_rejects_duplicates(
@@ -632,13 +680,35 @@ def test_mocked_multi_location_ingest_batch_gold(tmp_path, monkeypatch, capsys) 
         summary.results[0].extraction_id,
     )
     assert code == 0
-    gold_row = pq.ParquetFile(gold[0]["output_path"]).read().to_pylist()[0]
+    gold_path = Path(gold[0]["output_path"])
+    gold_row = pq.ParquetFile(gold_path).read().to_pylist()[0]
     manifest = [json.loads(line) for line in settings.manifest_path.read_text().splitlines()]
     selected_record = next(
         record for record in manifest if record["extraction_id"] == summary.results[0].extraction_id
     )
     assert gold_row["expected_hours"] == 25
-    assert gold_row["run_id"] == summary.run_id
-    assert gold_row["extraction_id"] == selected_record["extraction_id"]
-    assert gold_row["location_id"] == selected_record["location_id"] == "iasi"
-    assert gold_row["bronze_checksum_sha256"] == selected_record["response_checksum_sha256"]
+    bronze = Path(selected_record["bronze_file_path"])
+    sidecar = json.loads(bronze.with_suffix(".metadata.json").read_text(encoding="utf-8"))
+    checksum = hashlib.sha256(bronze.read_bytes()).hexdigest()
+    assert sidecar == selected_record
+    assert checksum == selected_record["response_checksum_sha256"]
+    assert gold_row["location_id"] == "iasi"
+    lineage = {
+        "source": selected_record["api_provider"],
+        "dataset": selected_record["dataset"],
+        "location_id": selected_record["location_id"],
+        "location_timezone": selected_record["location_timezone"],
+        "run_id": selected_record["run_id"],
+        "extraction_id": selected_record["extraction_id"],
+        "bronze_checksum_sha256": checksum,
+        "retrieved_at_utc": datetime.fromisoformat(selected_record["retrieved_at_utc"]),
+        "forecast_issue_time_utc": selected_record["forecast_issue_time_utc"],
+    }
+    assert {key: gold_row[key] for key in lineage} == lineage
+    assert all(
+        {key: row[key] for key in lineage} == lineage for row in first_tables["iasi"].to_pylist()
+    )
+    for path, row_count in ((first_paths["iasi"], 25), (gold_path, 1)):
+        frame = pd.read_parquet(path, engine="pyarrow")
+        assert len(frame) == row_count
+        assert frame["extraction_id"].tolist() == [lineage["extraction_id"]] * row_count
