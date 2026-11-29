@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 from collections.abc import Sequence
 from datetime import date
@@ -16,6 +17,7 @@ from weather_pipeline.ingestion.locations import LocationConfigurationError, loa
 from weather_pipeline.ingestion.service import IngestionValidationError
 from weather_pipeline.logging import configure_logging, get_logger
 from weather_pipeline.orchestration import run_pipeline
+from weather_pipeline.transformations.parquet import SilverValidationError, transform_extraction
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -38,6 +40,10 @@ def build_parser() -> argparse.ArgumentParser:
     ingest_parser.add_argument("--start-date", type=_parse_date, metavar="YYYY-MM-DD")
     ingest_parser.add_argument("--end-date", type=_parse_date, metavar="YYYY-MM-DD")
     ingest_parser.add_argument("--forecast-days", type=int, metavar="DAYS")
+    transform_parser = subcommands.add_parser(
+        "transform", help="Validate one Bronze extraction and write Silver Parquet."
+    )
+    transform_parser.add_argument("--extraction-id", required=True, metavar="ID")
     return parser
 
 
@@ -60,8 +66,61 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0 if artifacts.ingestion.status == "COMPLETED" else 1
     if arguments.command == "ingest":
         return _run_ingest(settings, arguments)
+    if arguments.command == "transform":
+        return _run_transform(settings, arguments.extraction_id)
     parser.error(f"unsupported command: {arguments.command}")
     return 2
+
+
+def _run_transform(settings: Settings, extraction_id: str) -> int:
+    """Render one machine-readable outcome for an offline transformation."""
+
+    try:
+        result = transform_extraction(settings, extraction_id)
+    except SilverValidationError as exc:
+        print(
+            json.dumps(
+                {
+                    "extraction_id": extraction_id,
+                    "outcome": "FAILED",
+                    "input_rows": exc.input_rows,
+                    "output_rows": 0,
+                    "output_path": None,
+                    "warnings": {},
+                    "errors": [str(exc)],
+                }
+            )
+        )
+        return 1
+    except Exception as exc:
+        print(
+            json.dumps(
+                {
+                    "extraction_id": extraction_id,
+                    "outcome": "FAILED",
+                    "input_rows": 0,
+                    "output_rows": 0,
+                    "output_path": None,
+                    "warnings": {},
+                    "errors": [f"Silver Parquet write or processing failed: {exc}"],
+                }
+            )
+        )
+        return 1
+    print(
+        json.dumps(
+            {
+                "extraction_id": result.extraction_id,
+                "outcome": "SUCCESS",
+                "input_rows": result.input_rows,
+                "output_rows": result.output_rows,
+                "output_path": str(result.output_path),
+                "warnings": result.warnings,
+                "errors": [],
+            }
+        )
+    )
+    return 0
 
 
 def _run_ingest(settings: Settings, arguments: argparse.Namespace) -> int:

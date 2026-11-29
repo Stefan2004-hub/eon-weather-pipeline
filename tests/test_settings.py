@@ -8,8 +8,12 @@ from pydantic import ValidationError
 from weather_pipeline.config import Settings
 
 
-def test_settings_resolve_output_paths_from_project_root(tmp_path: Path) -> None:
-    settings = Settings(project_root=tmp_path)
+def test_settings_resolve_output_paths_from_project_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in ("BRONZE_DIR", "SILVER_DIR", "GOLD_DIR", "REPORT_PATH", "TIMEZONE"):
+        monkeypatch.delenv(f"WEATHER_PIPELINE_{name}", raising=False)
+    settings = Settings(project_root=tmp_path, _env_file=None)
 
     assert settings.bronze_dir == tmp_path / "data/bronze"
     assert settings.silver_dir == tmp_path / "data/silver"
