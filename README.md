@@ -111,12 +111,18 @@ Gold is stored at `data/gold/source=open_meteo/dataset=<forecast|historical>/loc
 | `coverage_fraction`, `is_partial` | non-null float64, bool | Received divided by expected; true when received is below expected |
 | `temperature_valid_count`, `wind_valid_count` | non-null int32 | Non-null samples for each metric |
 | `temperature_avg_c`, `temperature_min_c`, `temperature_max_c` | nullable float64 | Temperature statistics, °C |
+| `heating_degree_days_c_day`, `cooling_degree_days_c_day` | nullable float64 | Heating and cooling degree days, °C·day |
 | `wind_avg_ms`, `wind_max_ms` | nullable float64 | Wind statistics, m/s |
+| `windy_hour_count` | nullable int32 | Wind speeds at or above the threshold, hourly samples |
 | `direct_solar_irradiation_kwh_m2` | nullable float64 | Complete-day direct irradiation on a horizontal plane, kWh/m² |
 | `direct_radiation_covered_seconds` | non-null int32 | Seconds covered by non-null direct-radiation intervals, s |
 | `direct_radiation_coverage_fraction` | non-null float64 | Covered seconds divided by actual local-day duration |
 
 `expected_hours` counts whole-hour UTC timestamps from one local midnight up to the next, so Bucharest daylight-saving days have 23 or 25 hours. Received hours count rows even when measurements are null; each metric uses its own non-null count and returns null statistics if no valid sample exists. Gold writes a row only for a local date with at least one received hour. Wholly absent dates have no row, and edge dates use full-day expected hours.
+
+Heating degree days are `max(heating_base_c − daily mean temperature, 0)`; cooling degree days are `max(daily mean temperature − cooling_base_c, 0)`. Defaults are 18 °C and 22 °C. Each complete local calendar day contributes one °C·day value regardless of whether daylight saving makes it 23, 24, or 25 hours long. Both values are null unless `temperature_valid_count == expected_hours`; a complete day can yield `0.0` for either or both. Windy hours count hourly wind speeds **greater than or equal to** the default 10 m/s threshold. The count is null unless `wind_valid_count == expected_hours`; a complete day can yield zero. Temperature and wind completeness are independent. These indicators are configurable weather proxies for energy planning, not measured energy production.
+
+The effective bases and threshold are stored in Gold schema metadata under `heating_base_c`, `cooling_base_c`, and `windy_threshold_ms`. Set the corresponding environment variables or `.env` entries to override them. Reaggregating an extraction from its existing Silver file replaces Gold at the same path, including older Gold files, with these columns and metadata for the current settings.
 
 For both the [Open-Meteo Forecast API](https://open-meteo.com/en/docs) and [Historical Weather API](https://open-meteo.com/en/docs/historical-weather-api), `direct_radiation` is the mean direct solar radiation on a horizontal plane over the **preceding hour**. A value at UTC time `t` therefore covers `[t − 1 hour, t)`. Gold converts each overlap with a local day using `radiation W/m² × overlap seconds ÷ 3,600,000`; a full hour at 500 W/m² contributes 0.5 kWh/m². When local midnight splits a UTC hour, the hourly mean is assumed uniform within that hour and allocated in proportion to each day's overlap. A reading ending exactly at midnight belongs to the preceding day.
 
@@ -142,6 +148,9 @@ Configuration is read from environment variables or an optional `.env` file. Cop
 | `WEATHER_PIPELINE_BRONZE_DIR` | `data/bronze` | Raw JSON output directory |
 | `WEATHER_PIPELINE_SILVER_DIR` | `data/silver` | Clean CSV and offline Parquet output directory |
 | `WEATHER_PIPELINE_GOLD_DIR` | `data/gold` | Daily summary output directory |
+| `WEATHER_PIPELINE_HEATING_BASE_C` | `18` | Heating degree-day base, °C; finite value |
+| `WEATHER_PIPELINE_COOLING_BASE_C` | `22` | Cooling degree-day base, °C; finite value |
+| `WEATHER_PIPELINE_WINDY_THRESHOLD_MS` | `10` | Inclusive windy-hour threshold, m/s; finite and nonnegative, including zero |
 | `WEATHER_PIPELINE_REPORT_PATH` | `data/analyst_report.md` | Markdown report location |
 | `WEATHER_PIPELINE_LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, or `ERROR` |
 

@@ -42,9 +42,12 @@ GOLD_SCHEMA = pa.schema(
         pa.field("temperature_avg_c", pa.float64()),
         pa.field("temperature_min_c", pa.float64()),
         pa.field("temperature_max_c", pa.float64()),
+        pa.field("heating_degree_days_c_day", pa.float64(), metadata={b"unit": "°C·day".encode()}),
+        pa.field("cooling_degree_days_c_day", pa.float64(), metadata={b"unit": "°C·day".encode()}),
         pa.field("wind_valid_count", pa.int32(), nullable=False),
         pa.field("wind_avg_ms", pa.float64()),
         pa.field("wind_max_ms", pa.float64()),
+        pa.field("windy_hour_count", pa.int32(), metadata={b"unit": b"hourly samples"}),
         pa.field(
             "direct_solar_irradiation_kwh_m2",
             pa.float64(),
@@ -166,6 +169,9 @@ def aggregate_extraction(settings: Settings, extraction_id: str) -> AggregateRes
             raise GoldValidationError(f"invalid hourly coverage on {local_date}")
         temperatures = [row["temperature_c"] for row in rows if row["temperature_c"] is not None]
         winds = [row["wind_speed_ms"] for row in rows if row["wind_speed_ms"] is not None]
+        mean_temperature = sum(temperatures) / len(temperatures) if temperatures else None
+        complete_temperature = len(temperatures) == expected_hours
+        complete_wind = len(winds) == expected_hours
         day_seconds = int((end - start).total_seconds())
         covered_seconds = 0
         irradiation = 0.0
@@ -191,14 +197,27 @@ def aggregate_extraction(settings: Settings, extraction_id: str) -> AggregateRes
                 "coverage_fraction": received_hours / expected_hours,
                 "is_partial": received_hours < expected_hours,
                 "temperature_valid_count": len(temperatures),
-                "temperature_avg_c": sum(temperatures) / len(temperatures)
-                if temperatures
-                else None,
+                "temperature_avg_c": mean_temperature,
                 "temperature_min_c": min(temperatures) if temperatures else None,
                 "temperature_max_c": max(temperatures) if temperatures else None,
+                "heating_degree_days_c_day": (
+                    max(settings.heating_base_c - mean_temperature, 0.0)
+                    if complete_temperature
+                    else None
+                ),
+                "cooling_degree_days_c_day": (
+                    max(mean_temperature - settings.cooling_base_c, 0.0)
+                    if complete_temperature
+                    else None
+                ),
                 "wind_valid_count": len(winds),
                 "wind_avg_ms": sum(winds) / len(winds) if winds else None,
                 "wind_max_ms": max(winds) if winds else None,
+                "windy_hour_count": (
+                    sum(wind >= settings.windy_threshold_ms for wind in winds)
+                    if complete_wind
+                    else None
+                ),
                 "direct_solar_irradiation_kwh_m2": (
                     irradiation if covered_seconds == day_seconds else None
                 ),
@@ -207,5 +226,11 @@ def aggregate_extraction(settings: Settings, extraction_id: str) -> AggregateRes
             }
         )
     destination = settings.gold_dir / relative
-    _write_parquet_atomically(destination, pa.Table.from_pylist(output, schema=GOLD_SCHEMA))
+    schema = GOLD_SCHEMA.with_metadata(
+        {
+            key.encode(): str(getattr(settings, key)).encode()
+            for key in ("heating_base_c", "cooling_base_c", "windy_threshold_ms")
+        }
+    )
+    _write_parquet_atomically(destination, pa.Table.from_pylist(output, schema=schema))
     return AggregateResult(extraction_id, table.num_rows, len(output), destination)
